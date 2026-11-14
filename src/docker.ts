@@ -120,7 +120,7 @@ export function sandbox(id: string, script: string, options: { timeoutMs?: numbe
 	const timeoutMs = options.timeoutMs ?? 120_000;
 	const maxOutput = options.maxOutput ?? 200_000;
 	const name = containerName(id, "sandbox");
-	const args = [...runOptions(id, name), config.docker.workerImage, "bash", "-lc", script];
+	const args = [...runOptions(id, name), config.docker.workerImage, "bash", "-c", script];
 	return new Promise((resolve) => {
 		const child = spawn("docker", args, { env: cliEnv(), stdio: ["ignore", "pipe", "pipe"] });
 		let output = "";

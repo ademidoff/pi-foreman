@@ -8,6 +8,7 @@ services:
     stop_grace_period: 40s
     env_file: .env
     environment:
+      NODE_ENV: production
       DATA_DIR: /data
       # Worker containers are started by the host's Docker daemon, which bind-mounts from this host path.
       HOST_DATA_DIR: ${FOREMAN_DATA_DIR:-/srv/pi-foreman/data}
