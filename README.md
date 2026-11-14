@@ -1,20 +1,20 @@
 # Pi Foreman
 
 A durable supervisor agent, built on [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable).
-It coordinates coding assignments and hands each one to a Pi coding agent (`pi --mode rpc`) that works in its own git
-worktree. You talk to it from the web (`https://code.demidoff.me`) or from Telegram.
+It coordinates coding assignments and hands each one to a Pi coding agent (`pi --mode rpc`) that runs in its own
+Docker container. You talk to it from the web (`https://code.demidoff.me`) or from Telegram.
 
 ```
- Web UI ─┐                       ┌─ worker a1: pi --mode rpc  (worktree /data/work/a1, branch foreman/a1-…)
-         ├─► supervisor agent ───┼─ worker a2: pi --mode rpc
-Telegram ┘   (pi-durable, SQLite)└─ …          reports back when done → supervisor reviews → push + PR
+ Web UI ─┐                       ┌─ container foreman-worker-a1: pi --mode rpc, mounts only /data/workers/a1
+         ├─► supervisor agent ───┼─ container foreman-worker-a2: …
+Telegram ┘   (pi-durable, SQLite)└─ …   reports back when done → supervisor reviews (sandbox) → push + PR
 ```
 
 - **Durable.** Conversations, tool calls, and assignment progress are committed to `/data/foreman.sqlite` before
   anything is shown. If the container restarts, unfinished supervisor turns resume. Each running worker reopens its
-  persisted Pi session and is told to continue (tested with `kill -9`).
+  persisted Pi session in a new container and is told to continue (tested with `kill -9`).
 - **Supervised.** A finished worker's report (final message, commits, diff stat) comes back to the supervisor as a
-  new message. The supervisor can inspect the worktree with `read`/`bash`, send fixes (`message_worker` steers a
+  new message. The supervisor can inspect the work and run tests in a sandbox container (`run_in_sandbox`), send fixes (`message_worker` steers a
   running worker, or starts a new run with its full context), and publish (`publish_assignment` pushes the branch
   and opens a PR).
 - **One shared conversation.** Web and Telegram are two views of the same supervisor. Every answer is sent to your
@@ -24,13 +24,30 @@ Telegram ┘   (pi-durable, SQLite)└─ …          reports back when done �
 
 | Tool | What it does |
 |---|---|
-| `start_assignment` | Clone/fetch the repo, create branch `foreman/<id>-<slug>` and a worktree, start a worker in the background |
+| `start_assignment` | Update the repo mirror, clone it into a new workspace on branch `foreman/<id>-<slug>`, start a worker container |
 | `list_assignments`, `assignment_details` | Status, the worker's report, git summary, activity log |
 | `message_worker` | Steer a running worker, or start a revision run with the same session |
-| `abort_assignment` | Stop a worker (keeps the worktree) |
+| `abort_assignment` | Stop a worker (keeps the workspace) |
 | `publish_assignment` | Commit leftovers, push, open (or find) the PR |
-| `close_assignment` | Remove the worktree when merged or abandoned |
-| `read`, `bash` | Review work in `/data/work` (secrets are removed from the environment) |
+| `close_assignment` | Remove the workspace and session when merged or abandoned |
+| `run_in_sandbox` | Run a review command (diff, tests) in a throwaway container with the workspace |
+
+## Isolation model
+
+| | Supervisor container | Worker / sandbox containers |
+|---|---|---|
+| Sees | everything in `/data`, Docker socket, all secrets | only `/data/workers/<id>` (workspace, its Pi config and session) |
+| Secrets | `GITHUB_TOKEN`, Telegram token, web password | only model API keys (`*_API_KEY`, `*_BASE_URL`, `WORKER_ENV`) |
+| Network | default compose network | `foreman-workers` bridge (internet, cannot reach the supervisor) |
+| Limits | none | `--cap-drop ALL`, `no-new-privileges`, memory/CPU/PID limits, `--rm` |
+
+A worker can write any file in its workspace, including its `.git` config and hooks. So the supervisor never runs
+git in a workspace itself. Status, diffs, and commits run in sandbox containers. Commits come back as a `git bundle`
+(plain data), are fetched into a private bare mirror, and are pushed from there. That mirror is the only place git
+sees the token. The supervisor also has no shell tool of its own.
+
+The supervisor has the Docker socket, which is root-equivalent on the host. Protect it like root: use a strong
+`WEB_PASSWORD`, set `TELEGRAM_ALLOWED_USERS`, and keep the port bound to `127.0.0.1`.
 
 ## Deploy on the VPS (Docker)
 
@@ -38,21 +55,20 @@ Telegram ┘   (pi-durable, SQLite)└─ …          reports back when done �
 # 1. Docker (skip if installed)
 curl -fsSL https://get.docker.com | sh
 
-# 2. Code and config
+# 2. Code, data directory, config
 git clone <this repo> /opt/pi-foreman && cd /opt/pi-foreman   # or scp/rsync the directory
-cp .env.example .env && chmod 600 .env && nano .env           # models, API keys, GITHUB_TOKEN, WEB_PASSWORD, Telegram
+sudo install -d -o 1000 -g 1000 /srv/pi-foreman/data           # all state; owned by the image's uid 1000
+cp .env.example .env && chmod 600 .env && nano .env           # models, keys, GITHUB_TOKEN, WEB_PASSWORD, Telegram
+echo "DOCKER_GID=$(getent group docker | cut -d: -f3)" >> .env
 
 # 3. Run
 docker compose up -d --build
 docker compose logs -f        # "pi-foreman ready …" and, with Telegram, "telegram: webhook set to …"
 ```
 
-`restart: always` brings it back after crashes and reboots. Data lives in the named volume `foreman-data`
-(`docker volume inspect pi-foreman_foreman-data`). Back it up with:
-
-```bash
-docker run --rm -v pi-foreman_foreman-data:/data -v "$PWD":/backup debian tar czf /backup/foreman-data.tgz -C /data .
-```
+`restart: always` brings it back after crashes and reboots. On start it removes worker containers left over from
+the previous process, and the runs resume in new ones. All state is in `/srv/pi-foreman/data`. Back it up with
+`sudo tar czf foreman-data.tgz -C /srv/pi-foreman data`.
 
 To update, run `git pull && docker compose up -d --build`. In-flight work resumes after the restart.
 
@@ -111,23 +127,22 @@ the supervisor.
 - **Models.** `SUPERVISOR_MODEL` is used through pi-ai. `WORKER_MODEL` is passed to `pi --model`. Each can be any
   `provider/id` with its API key set (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, …). The
   supervisor can also pick a model per assignment.
-- **Worker Pi config.** Workers use `PI_CODING_AGENT_DIR=/data/pi-agent`. Put `settings.json`, skills, extensions,
-  or an `auth.json` (for subscription logins) there:
-  `docker compose cp ~/.pi/agent/auth.json foreman:/data/pi-agent/`. Workers run with `--no-approve`, so a
-  repository's own `.pi/` configuration is ignored.
-- **Secrets.** `GITHUB_TOKEN`, the Telegram token, and the web password are removed from the environment of
-  workers and of the supervisor's `bash`. git gets the token only through a credential helper in the supervisor's
-  own git processes. Workers commit locally; only `publish_assignment` pushes.
-- **Toolchains.** Workers run the project's tests inside this container. Add the Go/Rust/… toolchains your repos
-  need to the `Dockerfile`.
-- **Isolation.** All workers share the container, and its user can reach the network. Treat the container as the
-  trust boundary. For untrusted repositories, run one container per worker instead.
+- **Worker Pi config.** `/srv/pi-foreman/data/pi-agent` is a template. Each new assignment gets its own copy as
+  `PI_CODING_AGENT_DIR`. Put `settings.json`, skills, extensions, or an `auth.json` (for subscription logins)
+  there. A worker can only change its own copy. Workers run with `--no-approve`, so a repository's own `.pi/`
+  configuration is ignored.
+- **Toolchains.** Workers and sandboxes use `WORKER_IMAGE` (default: this image, with Node, Python, git, and build
+  tools). For Go, Rust, etc., build an image `FROM pi-foreman:latest` that adds them, and set `WORKER_IMAGE`. Keep
+  the Pi CLI at `WORKER_PI_CLI`.
+- **Resources.** `WORKER_MEMORY`, `WORKER_CPUS`, and `WORKER_PIDS_LIMIT` apply per container, and
+  `MAX_PARALLEL_WORKERS` caps how many run at once.
 
 ## Development
 
 ```bash
 npm install
-cp .env.example .env   # set DATA_DIR=./data and SECURE_COOKIES=false for http://localhost
+docker build -t pi-foreman:latest .   # the worker image
+cp .env.example .env   # set DATA_DIR and HOST_DATA_DIR to the same absolute path, SECURE_COOKIES=false
 set -a; . ./.env; set +a; npm start
 npm run typecheck
 ```

@@ -1,14 +1,13 @@
 // Assignments: durable background tasks that run one Pi worker each, and the supervisor's tools to manage them.
 //
 // Lifecycle of one assignment run (a pi-durable task, so every step survives restarts):
-//   prepare  → clone/fetch the repo, create the worktree and branch
-//   work     → wait for a worker slot, run `pi --mode rpc` in the worktree until it settles
+//   prepare  → update the repo mirror, create the assignment's directory and its clone on a new branch
+//   work     → wait for a worker slot, run `pi --mode rpc` in a worker container until it settles
 //              (after a restart the worker reopens its persisted session and is told to continue)
 //   report   → post the result to the supervisor's conversation as a new input, so it reviews it
-// Revisions (feedback after a run finished) start a new run of the same assignment, in the same worktree and Pi
+// Revisions (feedback after a run finished) start a new run of the same assignment, in the same workspace and Pi
 // session, so the worker keeps its full context.
 import { rm } from "node:fs/promises";
-import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
 	defineDoc,
@@ -21,18 +20,18 @@ import {
 } from "@earendil-works/pi-durable";
 import { bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { config } from "./config.ts";
+import { prepareWorkerDir, sandbox, WORKSPACE, workerDir } from "./docker.ts";
 import {
+	branchExists,
 	changeSummary,
-	commitAll,
+	collectBranch,
 	defaultBranch,
+	ensureMirror,
 	ensurePullRequest,
-	ensureRepo,
-	ensureWorktree,
-	git,
+	ensureWorkspace,
 	parseRepo,
-	push,
+	pushBranch,
 	repoAllowed,
-	repoDir,
 	repoSlug,
 	slugify,
 	truncate,
@@ -56,7 +55,6 @@ export type Assignment = {
 	repo: string;
 	base: string;
 	branch: string;
-	worktree: string;
 	status: AssignmentStatus;
 	model: string;
 	thinking?: string;
@@ -144,8 +142,9 @@ export const AssignmentRun = defineTask<RunInput, RunState, null>({
 			try {
 				await update(runtime, a.id, { status: "preparing" }, context);
 				const repo = parseRepo(a.repo);
-				const dir = await ensureRepo(repo, runtime.signal);
-				await ensureWorktree(repo, dir, a.worktree, a.branch, a.base, runtime.signal);
+				await ensureMirror(repo, runtime.signal);
+				await prepareWorkerDir(a.id);
+				await ensureWorkspace(repo, a.id, a.branch, a.base, runtime.signal);
 				await runtime.commit(() => ({ status: "running", checkpoint: { phase: "work" } }), context);
 			} catch (error) {
 				if (runtime.signal.aborted) throw error;
@@ -169,7 +168,7 @@ export const AssignmentRun = defineTask<RunInput, RunState, null>({
 				if (a === undefined) throw new Error(`assignment ${id} is missing`);
 				await update(runtime, a.id, { status: "queued" }, context);
 				release = await workerSlots.acquire(runtime.signal);
-				worker = new Worker({ assignmentId: a.id, cwd: a.worktree, model: a.model, thinking: a.thinking });
+				worker = new Worker({ assignmentId: a.id, model: a.model, thinking: a.thinking });
 				await update(runtime, a.id, { status: "running" }, context);
 				await worker.start();
 				const prompted = task.state.checkpoint.prompted === true;
@@ -184,15 +183,15 @@ export const AssignmentRun = defineTask<RunInput, RunState, null>({
 				);
 				// Closing the Harness (shutdown) also aborts the signal: leave the task as it is, to resume later.
 				if (runtime.signal.aborted) return;
-				const changes = await changeSummary(a.worktree, a.base).catch((e) => `(git summary failed: ${errorText(e)})`);
+				const changes = await changeSummary(a.id, a.base).catch((e) => `(git summary failed: ${errorText(e)})`);
 				const status = result.error !== undefined ? "failed" : result.aborted ? "aborted" : "review";
 				const lines = [
 					`[assignment ${a.id} ${status === "review" ? "finished" : status}] ${a.title}`,
-					`Repository: ${a.repo}, branch ${a.branch} (base ${a.base}), worktree ${a.worktree}`,
+					`Repository: ${a.repo}, branch ${a.branch} (base ${a.base})`,
 					result.error ? `Error: ${result.error}` : undefined,
 					`Worker's final report:\n${truncate(result.finalText.trim() || "(none)", 6000)}`,
 					changes,
-					"Review the work (assignment_details, read/bash in the worktree). Then publish it, send the worker " +
+					"Review the work (assignment_details, run_in_sandbox). Then publish it, send the worker " +
 						"feedback with message_worker, or report to the user.",
 				];
 				const report = lines.filter((line) => line !== undefined).join("\n\n");
@@ -331,8 +330,8 @@ async function startRun(
 const startAssignment = defineTool({
 	name: "start_assignment",
 	description:
-		"Delegate a coding assignment to a new Pi worker agent. It works in the background in its own git worktree on a " +
-		"new branch of the GitHub repository and commits there; its result is reported back to you as a new message " +
+		"Delegate a coding assignment to a new Pi worker agent. It works in the background in its own container, in a " +
+		"clone of the GitHub repository on a new branch, and commits there; its result is reported back to you as a new message " +
 		"when it finishes. Write complete, self-contained instructions: the worker sees nothing of this conversation.",
 	parameters: obj({
 		repo: str({ description: "GitHub repository, owner/name" }),
@@ -347,11 +346,9 @@ const startAssignment = defineTool({
 		const repo = parseRepo(args.repo);
 		if (!repoAllowed(repo)) return text(`Repository ${repoSlug(repo)} is not in ALLOWED_REPOS.`, true);
 		// Resolve the base branch now, so the branch is known and a bad repository fails here, not in the background.
-		const dir = await ensureRepo(repo);
-		const base = args.base ?? (await defaultBranch(dir));
-		await git(["rev-parse", "--verify", `origin/${base}`], dir).catch(() => {
-			throw new Error(`Branch ${base} does not exist in ${repoSlug(repo)}`);
-		});
+		const mirror = await ensureMirror(repo);
+		const base = args.base ?? (await defaultBranch(mirror));
+		if (!(await branchExists(mirror, base))) throw new Error(`Branch ${base} does not exist in ${repoSlug(repo)}`);
 		const id = await api.commit(async (tx) => {
 			const doc = await tx.doc(AssignmentsDoc);
 			const id = `a${doc.next}`;
@@ -363,7 +360,6 @@ const startAssignment = defineTool({
 				repo: repoSlug(repo),
 				base,
 				branch: `${config.github.branchPrefix}${id}-${slugify(args.title)}`,
-				worktree: join(config.paths.work, id),
 				status: "queued" as const,
 				model: args.model ?? config.worker.model,
 				thinking: args.thinking ?? config.worker.thinking,
@@ -399,18 +395,17 @@ const assignmentDetails = defineTool({
 	name: "assignment_details",
 	description:
 		"Details of one assignment: status, the worker's last report, git status/commits/diff stat, and the tail of its " +
-		"activity log. Use read/bash in its worktree for the full diff.",
+		"activity log. Use run_in_sandbox for the full diff or to run its tests.",
 	parameters: obj({ id: str(), logLines: opt(num({ description: "Log lines to include (default 40)" })) }),
 	replay: "safe",
 	execute: async (args, api, context) => {
 		const a = await reconcile(await getAssignment(api, args.id, context), context);
 		if (a === undefined) return text(`No assignment ${args.id}.`, true);
 		const log = (await readLogTail(a.id)).trimEnd().split("\n").slice(-(args.logLines ?? 40)).join("\n");
-		const changes = await changeSummary(a.worktree, a.base).catch((e) => `(no worktree: ${errorText(e)})`);
+		const changes = a.status === "closed" ? "(closed: workspace removed)" : await changeSummary(a.id, a.base).catch((e) => `(no workspace: ${errorText(e)})`);
 		return text(
 			[
 				describe(a),
-				`Worktree: ${a.worktree}`,
 				`Instructions:\n${truncate(a.instructions, 3000)}`,
 				a.summary ? `Worker's last report:\n${a.summary}` : "No report yet.",
 				changes,
@@ -424,7 +419,7 @@ const messageWorker = defineTool({
 	name: "message_worker",
 	description:
 		"Send a message to an assignment's worker. While it is running, the message steers it at its next step. After it " +
-		"finished (review/failed/aborted/published), it starts a new run in the same worktree with the worker's full " +
+		"finished (review/failed/aborted/published), it starts a new run in the same workspace with the worker's full " +
 		"previous context: use this to request fixes or changes.",
 	parameters: obj({ id: str(), message: str() }),
 	replay: "unsafe",
@@ -437,7 +432,7 @@ const messageWorker = defineTool({
 			return text(`Steered ${a.id}.`);
 		}
 		if (ACTIVE.includes(a.status)) return text(`${a.id} is ${a.status}; its worker has not started yet. Try again shortly.`, true);
-		if (a.status === "closed") return text(`${a.id} is closed (its worktree was removed).`, true);
+		if (a.status === "closed") return text(`${a.id} is closed (its workspace was removed).`, true);
 		await startRun(api, a.id, args.message, context);
 		return text(`Started run ${a.runs + 1} of ${a.id} with your message. You will get its report.`);
 	},
@@ -445,7 +440,7 @@ const messageWorker = defineTool({
 
 const abortAssignment = defineTool({
 	name: "abort_assignment",
-	description: "Stop an assignment's running worker. The worktree and branch are kept; message_worker can resume it.",
+	description: "Stop an assignment's running worker. The workspace and branch are kept; message_worker can resume it.",
 	parameters: obj({ id: str() }),
 	replay: "unsafe",
 	execute: async (args, api, context) => {
@@ -473,11 +468,11 @@ const publishAssignment = defineTool({
 		const a = await reconcile(await getAssignment(api, args.id, context), context);
 		if (a === undefined) return text(`No assignment ${args.id}.`, true);
 		if (ACTIVE.includes(a.status)) return text(`${a.id} is still ${a.status}; wait for it or abort it first.`, true);
+		if (a.status === "closed") return text(`${a.id} is closed (its workspace was removed).`, true);
 		const repo = parseRepo(a.repo);
-		await commitAll(a.worktree, `${a.title}\n\nRemaining changes of foreman assignment ${a.id}.`);
-		const ahead = (await git(["rev-list", "--count", `origin/${a.base}..HEAD`], a.worktree)).trim();
-		if (ahead === "0") return text(`${a.id} has no commits ahead of ${a.base}; nothing to publish.`, true);
-		await push(a.worktree, a.branch);
+		const ahead = await collectBranch(repo, a.id, a.branch, a.base, `${a.title}\n\nRemaining changes of foreman assignment ${a.id}.`);
+		if (ahead === 0) return text(`${a.id} has no commits ahead of ${a.base}; nothing to publish.`, true);
+		await pushBranch(repo, a.branch);
 		const body =
 			args.body ??
 			`${a.summary ?? ""}\n\n---\nDelegated by Pi Foreman, assignment \`${a.id}\`.\n\n<details><summary>Instructions</summary>\n\n${a.instructions}\n\n</details>`;
@@ -500,17 +495,17 @@ const publishAssignment = defineTool({
 const closeAssignment = defineTool({
 	name: "close_assignment",
 	description:
-		"Close a finished assignment and delete its worktree (the local branch and any pushed branch/PR stay). Use when " +
-		"it is merged or abandoned.",
+		"Close a finished assignment and delete its workspace and worker session (any pushed branch/PR stays). Use " +
+		"when it is merged or abandoned.",
 	parameters: obj({ id: str() }),
 	replay: "safe",
 	execute: async (args, api, context) => {
 		const a = await reconcile(await getAssignment(api, args.id, context), context);
 		if (a === undefined) return text(`No assignment ${args.id}.`, true);
 		if (ACTIVE.includes(a.status)) return text(`${a.id} is still ${a.status}; abort it first.`, true);
-		await git(["worktree", "remove", "--force", a.worktree], repoDir(parseRepo(a.repo))).catch(() =>
-			rm(a.worktree, { recursive: true, force: true }),
-		);
+		// Workers can leave read-only files behind: make everything writable in a sandbox first.
+		await sandbox(a.id, `chmod -R u+rwX /worker 2>/dev/null; true`, { timeoutMs: 120_000 }).catch(() => undefined);
+		await rm(workerDir(a.id), { recursive: true, force: true });
 		await api.commit(async (tx) => {
 			const doc = await tx.doc(AssignmentsDoc);
 			const item = doc.items[a.id];
@@ -521,6 +516,30 @@ const closeAssignment = defineTool({
 		}, context);
 		host.onAssignmentsChanged?.();
 		return text(`Closed ${a.id}.`);
+	},
+});
+
+const runInSandbox = defineTool({
+	name: "run_in_sandbox",
+	description:
+		`Run a bash command in a fresh, isolated container with an assignment's workspace (cwd ${WORKSPACE}), to review ` +
+		"its work: git diff/log, read files, run tests or linters. The container has the worker's tools and network " +
+		"access but no credentials. Changes to files persist in the workspace, so prefer read-only commands; ask the " +
+		"worker (message_worker) to change code.",
+	parameters: obj({
+		id: str({ description: "Assignment ID" }),
+		command: str({ description: "bash command, e.g. git diff origin/main --stat; npm test" }),
+		timeoutSeconds: opt(num({ description: "Default 120, at most 1800" })),
+	}),
+	replay: "unsafe",
+	execute: async (args, api, context) => {
+		const a = await reconcile(await getAssignment(api, args.id, context), context);
+		if (a === undefined) return text(`No assignment ${args.id}.`, true);
+		if (a.status === "closed") return text(`${a.id} is closed (its workspace was removed).`, true);
+		const timeoutMs = Math.min(1800, Math.max(5, args.timeoutSeconds ?? 120)) * 1000;
+		const result = await sandbox(a.id, args.command, { timeoutMs, maxOutput: 60_000 });
+		const status = result.timedOut ? `timed out after ${timeoutMs / 1000}s` : `exit code ${result.code}`;
+		return text(`${result.output.trimEnd() || "(no output)"}\n[${status}]`, result.code !== 0);
 	},
 });
 
@@ -535,5 +554,6 @@ export const AssignmentTools = defineExtension({
 		abortAssignment,
 		publishAssignment,
 		closeAssignment,
+		runInSandbox,
 	],
 });

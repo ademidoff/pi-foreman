@@ -1,20 +1,25 @@
 services:
   foreman:
     build: .
-    image: pi-foreman:latest
+    image: pi-foreman:latest        # also the default WORKER_IMAGE
     container_name: pi-foreman
     restart: always
-    init: true                  # forwards SIGTERM so the supervisor shuts down cleanly and resumes on start
-    stop_grace_period: 30s
+    init: true                      # forwards SIGTERM so the supervisor shuts down cleanly and resumes on start
+    stop_grace_period: 40s
     env_file: .env
+    environment:
+      DATA_DIR: /data
+      # Worker containers are started by the host's Docker daemon, which bind-mounts from this host path.
+      HOST_DATA_DIR: ${FOREMAN_DATA_DIR:-/srv/pi-foreman/data}
+    group_add:
+      - "${DOCKER_GID:?set DOCKER_GID in .env: getent group docker | cut -d: -f3}"
     volumes:
-      - foreman-data:/data
+      # Same path on both sides is not required, but HOST_DATA_DIR must be this host path.
+      - ${FOREMAN_DATA_DIR:-/srv/pi-foreman/data}:/data
+      - /var/run/docker.sock:/var/run/docker.sock
     ports:
       # Only reachable from the host: your reverse proxy forwards code.demidoff.me here.
       - "127.0.0.1:8080:8080"
     logging:
       driver: json-file
       options: { max-size: "20m", max-file: "5" }
-
-volumes:
-  foreman-data:

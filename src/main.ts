@@ -3,10 +3,10 @@ import { mkdir } from "node:fs/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { AssignmentTools, host, reconcileAll } from "./assignments.ts";
-import { config, scrubbedEnv } from "./config.ts";
+import { config } from "./config.ts";
+import { initDocker } from "./docker.ts";
 import { Supervisor } from "./supervisor.ts";
 import { TelegramBridge } from "./telegram.ts";
 import { startWeb } from "./web.ts";
@@ -16,6 +16,8 @@ const context = BACKGROUND_CONTEXT;
 for (const dir of Object.values(config.paths)) {
 	if (!dir.endsWith(".sqlite")) await mkdir(dir, { recursive: true });
 }
+
+await initDocker();
 
 const models = builtinModels();
 const { provider, modelId } = config.supervisor.model;
@@ -37,8 +39,6 @@ const harness = await Harness.open(
 		models,
 		registry,
 		identity: { attribution: { name: "pi-foreman", url: config.publicUrl ?? "https://github.com/earendil-works/pi" } },
-		// The supervisor's read/bash tools work in the worktrees directory and never see secrets.
-		env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? config.paths.work, shellEnv: scrubbedEnv() }),
 		settings: {
 			retry: { maxRetries: 5 },
 			// Container restarts during long worker runs count as restarts of their task.
@@ -57,10 +57,10 @@ const harness = await Harness.open(
 );
 host.harness = harness;
 
-const root = await harness.root(context, { agent: { model: config.supervisor.model, cwd: config.paths.work } });
+const root = await harness.root(context, { agent: { model: config.supervisor.model } });
 // Follow the environment on every start, so changing SUPERVISOR_MODEL takes effect after a restart.
 await root.configure(
-	{ model: config.supervisor.model, thinkingLevel: config.supervisor.thinking ?? null, cwd: config.paths.work },
+	{ model: config.supervisor.model, thinkingLevel: config.supervisor.thinking ?? null },
 	context,
 );
 harness.resume(); // continue runs and assignments the last process left unfinished

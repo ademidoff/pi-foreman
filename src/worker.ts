@@ -1,22 +1,16 @@
-// One Pi coding agent worker: a `pi --mode rpc` subprocess working in an assignment's worktree.
-// Its session is persisted under DATA_DIR/pi-sessions with the assignment ID as session ID, so after a restart the
-// worker reopens the same session and remembers everything it did.
-import { type ChildProcess, spawn } from "node:child_process";
+// One Pi coding agent worker: `pi --mode rpc` in its own container (see docker.ts), working in the assignment's
+// workspace. Its session is persisted in the assignment's directory with the assignment ID as session ID, so after a
+// restart the worker reopens the same session and remembers everything it did.
+import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { config, scrubbedEnv } from "./config.ts";
+import { join } from "node:path";
+import { config } from "./config.ts";
+import { removeContainer, spawnWorkerContainer, WORKER_PI_DIR } from "./docker.ts";
 import { shortError } from "./view.ts";
 
-const PI_CLI = join(
-	dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))),
-	"bundle",
-	"cli.js",
-);
-
 export const WORKER_GUIDELINES = `You are a worker agent supervised by "Pi Foreman", an automated coordinator.
-You work alone and unattended in a git worktree on a dedicated branch; nobody can answer questions mid-task, so make
+You work alone and unattended in a container, in a git clone on a dedicated branch; nobody can answer questions mid-task, so make
 reasonable decisions and note them. Rules:
 - Stay inside the current working directory.
 - Commit your work with clear commit messages as you go (git add/commit). Never push, never change remotes or branches.
@@ -62,10 +56,10 @@ type Pending = { resolve: (data: any) => void; reject: (error: Error) => void };
 
 export class Worker {
 	readonly assignmentId: string;
-	readonly cwd: string;
 	readonly model: string;
 	readonly thinking: string | undefined;
 	#child: ChildProcess | undefined;
+	#containerName: string | undefined;
 	#pending = new Map<string, Pending>();
 	#nextId = 0;
 	#settledWaiters: Array<(aborted: boolean) => void> = [];
@@ -76,9 +70,8 @@ export class Worker {
 	/** Set when the newest assistant message ended in a model error. */
 	#lastError: string | undefined;
 
-	constructor(options: { assignmentId: string; cwd: string; model?: string; thinking?: string }) {
+	constructor(options: { assignmentId: string; model?: string; thinking?: string }) {
 		this.assignmentId = options.assignmentId;
-		this.cwd = options.cwd;
 		this.model = options.model ?? config.worker.model;
 		this.thinking = options.thinking ?? config.worker.thinking;
 	}
@@ -88,15 +81,14 @@ export class Worker {
 	}
 
 	async start(): Promise<void> {
-		await mkdir(config.paths.piSessions, { recursive: true });
-		await mkdir(config.paths.piAgentDir, { recursive: true });
 		const guidelines = [WORKER_GUIDELINES, config.worker.instructions].filter(Boolean).join("\n\n");
 		const args = [
-			PI_CLI,
+			"node",
+			config.docker.piCli,
 			"--mode",
 			"rpc",
 			"--session-dir",
-			config.paths.piSessions,
+			`${WORKER_PI_DIR}/sessions`,
 			"--session-id",
 			this.assignmentId,
 			"--name",
@@ -109,20 +101,11 @@ export class Worker {
 		];
 		if (this.thinking !== undefined) args.push("--thinking", this.thinking);
 
-		const child = spawn(process.execPath, args, {
-			cwd: this.cwd,
-			env: scrubbedEnv({
-				PI_CODING_AGENT_DIR: config.paths.piAgentDir,
-				PI_SKIP_VERSION_CHECK: "1",
-				GIT_TERMINAL_PROMPT: "0",
-				GIT_AUTHOR_NAME: config.github.gitName,
-				GIT_AUTHOR_EMAIL: config.github.gitEmail,
-				GIT_COMMITTER_NAME: config.github.gitName,
-				GIT_COMMITTER_EMAIL: config.github.gitEmail,
-			}),
-			stdio: ["pipe", "pipe", "pipe"],
-		});
+		// Remove a container of the same name left by a crashed process, then start this one.
+		await removeContainer(`foreman-worker-${this.assignmentId}`);
+		const { child, name } = spawnWorkerContainer(this.assignmentId, args);
 		this.#child = child;
+		this.#containerName = name;
 		child.stderr!.on("data", (chunk: Buffer) => {
 			this.#stderr = (this.#stderr + chunk.toString()).slice(-8000);
 		});
@@ -151,8 +134,8 @@ export class Worker {
 		child.on("error", (error) => onGone(new Error(`Worker process failed: ${error.message}`)));
 		child.stdin!.on("error", () => {});
 		liveWorkers.set(this.assignmentId, this);
-		// Fail fast on a bad model or missing credentials.
-		await this.request({ type: "get_state" });
+		// Fail fast on a bad model, missing credentials, or a missing image (a pull can take a while).
+		await this.request({ type: "get_state" }, 10 * 60_000);
 	}
 
 	/** One RPC command. Rejects when the worker exits or does not answer within `timeoutMs`. */
@@ -312,13 +295,17 @@ export class Worker {
 	async stop(): Promise<void> {
 		if (liveWorkers.get(this.assignmentId) === this) liveWorkers.delete(this.assignmentId);
 		const child = this.#child;
-		if (child === undefined || this.#exited) return;
-		const exit = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-		child.stdin!.end();
-		child.kill("SIGTERM");
-		const killer = setTimeout(() => child.kill("SIGKILL"), 10_000);
-		await exit;
-		clearTimeout(killer);
+		if (child === undefined) return;
+		if (!this.#exited) {
+			const exit = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+			child.stdin!.end(); // Pi shuts down on stdin EOF; the container exits and is removed (--rm)
+			const killer = setTimeout(() => child.kill("SIGTERM"), 10_000);
+			let timer: NodeJS.Timeout | undefined;
+			await Promise.race([exit, new Promise<void>((resolve) => (timer = setTimeout(resolve, 20_000)))]);
+			clearTimeout(killer);
+			clearTimeout(timer);
+		}
+		if (this.#containerName !== undefined) await removeContainer(this.#containerName);
 	}
 }
 

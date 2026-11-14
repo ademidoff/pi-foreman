@@ -76,6 +76,21 @@ export const config = {
 		secureCookies: env("SECURE_COOKIES", "true") !== "false",
 	},
 
+	docker: {
+		/** Image for worker and sandbox containers: this image, or one built FROM it with more toolchains. */
+		workerImage: env("WORKER_IMAGE", "pi-foreman:latest"),
+		/** Pi CLI inside the worker image. */
+		piCli: env("WORKER_PI_CLI", "/app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),
+		network: env("WORKER_NETWORK", "foreman-workers"),
+		memory: env("WORKER_MEMORY", "4g"),
+		cpus: env("WORKER_CPUS", "2"),
+		pidsLimit: Math.floor(positive("WORKER_PIDS_LIMIT", 1024)),
+		/** DATA_DIR as the Docker daemon (the host) sees it, for bind mounts into worker containers. */
+		hostDataDir: env("HOST_DATA_DIR", dataDir),
+		/** Extra variables passed to workers (all *_API_KEY / *_BASE_URL variables are passed automatically). */
+		passEnv: list("WORKER_ENV"),
+	},
+
 	telegram: telegramToken === undefined
 		? undefined
 		: {
@@ -93,11 +108,12 @@ export const config = {
 
 	paths: {
 		database: join(dataDir, "foreman.sqlite"),
+		/** Bare mirrors of the GitHub repositories; only the supervisor touches them. */
 		repos: join(dataDir, "repos"),
-		work: join(dataDir, "work"),
+		/** One directory per assignment (workspace + Pi config/session), the only thing its containers mount. */
+		workers: join(dataDir, "workers"),
 		logs: join(dataDir, "logs"),
-		piSessions: join(dataDir, "pi-sessions"),
-		/** PI_CODING_AGENT_DIR for workers: put settings.json, skills, extensions, auth.json here. */
+		/** Template of the workers' Pi config (settings.json, skills, extensions, auth.json), copied per assignment. */
 		piAgentDir: join(dataDir, "pi-agent"),
 	},
 };
