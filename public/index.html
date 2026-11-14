@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi Foreman</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>Pi Foreman</h1>
+  <span id="status" class="status">connecting…</span>
+  <button id="toggle-side" class="ghost">Assignments</button>
+  <button id="logout" class="ghost">Log out</button>
+</header>
+<main>
+  <section id="chat">
+    <div id="messages">
+      <button id="earlier" class="ghost hidden">Load earlier</button>
+      <div id="items"></div>
+      <div id="live"></div>
+    </div>
+    <form id="composer">
+      <textarea id="input" rows="2" placeholder="Ask the foreman… (Enter to send, Shift+Enter for a newline)"></textarea>
+      <div class="actions">
+        <label title="While busy: steer the current answer instead of queueing"><input type="checkbox" id="steer"> steer</label>
+        <button type="button" id="stop" class="ghost">Stop</button>
+        <button type="submit">Send</button>
+      </div>
+    </form>
+  </section>
+  <aside id="side">
+    <h2>Assignments</h2>
+    <div id="assignments"></div>
+  </aside>
+</main>
+<dialog id="log-dialog">
+  <div class="dialog-head">
+    <strong id="log-title"></strong>
+    <span>
+      <button id="log-abort" class="ghost danger">Abort</button>
+      <button id="log-close" class="ghost">Close</button>
+    </span>
+  </div>
+  <pre id="log"></pre>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>

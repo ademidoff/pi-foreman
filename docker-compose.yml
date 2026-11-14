@@ -1,0 +1,20 @@
+services:
+  foreman:
+    build: .
+    image: pi-foreman:latest
+    container_name: pi-foreman
+    restart: always
+    init: true                  # forwards SIGTERM so the supervisor shuts down cleanly and resumes on start
+    stop_grace_period: 30s
+    env_file: .env
+    volumes:
+      - foreman-data:/data
+    ports:
+      # Only reachable from the host: your reverse proxy forwards code.demidoff.me here.
+      - "127.0.0.1:8080:8080"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+volumes:
+  foreman-data:
