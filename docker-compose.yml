@@ -19,7 +19,7 @@ services:
       - ${FOREMAN_DATA_DIR:-/srv/pi-foreman/data}:/data
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
-      # Only reachable from the host: your reverse proxy forwards code.demidoff.me here.
+      # Only reachable from the host: your reverse proxy forwards foreman.example.com here.
       - "127.0.0.1:8080:8080"
     logging:
       driver: json-file

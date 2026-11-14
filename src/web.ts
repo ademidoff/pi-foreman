@@ -1,5 +1,5 @@
 // HTTP server: the web UI (single-user password login), its JSON/SSE API, and the /webhook/* namespace.
-// Meant to run behind an existing reverse proxy that terminates TLS for code.demidoff.me.
+// Meant to run behind an existing reverse proxy that terminates TLS for the public domain (PUBLIC_URL).
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";

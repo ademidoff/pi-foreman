@@ -2,7 +2,9 @@
 
 A durable supervisor agent, built on [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable).
 It coordinates coding assignments and hands each one to a Pi coding agent (`pi --mode rpc`) that runs in its own
-Docker container. You talk to it from the web (`https://code.demidoff.me`) or from Telegram.
+Docker container. You talk to it from the web or from Telegram.
+
+`foreman.example.com` below is a placeholder: replace it with your own domain, here and in `PUBLIC_URL`.
 
 ```
  Web UI ─┐                       ┌─ container foreman-worker-a1: pi --mode rpc, mounts only /data/workers/a1
@@ -72,9 +74,9 @@ the previous process, and the runs resume in new ones. All state is in `/srv/pi-
 
 To update, run `git pull && docker compose up -d --build`. In-flight work resumes after the restart.
 
-### Reverse proxy for code.demidoff.me
+### Reverse proxy
 
-The app listens on `127.0.0.1:8080`. Proxy the whole host to it. Two details matter:
+The app listens on `127.0.0.1:8080`. Proxy the whole host (your domain) to it. Two details matter:
 
 1. Server-sent events (`/api/events`) must not be buffered.
 2. `/webhook/*` must be reachable from the internet. `/webhook/telegram` authenticates Telegram by its secret
@@ -84,9 +86,9 @@ The app listens on `127.0.0.1:8080`. Proxy the whole host to it. Two details mat
 
 ```nginx
 server {
-    server_name code.demidoff.me;
+    server_name foreman.example.com;
     listen 443 ssl http2;
-    # ssl_certificate … (e.g. certbot --nginx -d code.demidoff.me)
+    # ssl_certificate … (e.g. certbot --nginx -d foreman.example.com)
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -103,10 +105,10 @@ server {
 }
 ```
 
-**Caddy**: `code.demidoff.me { reverse_proxy 127.0.0.1:8080 { flush_interval -1 } }`
+**Caddy**: `foreman.example.com { reverse_proxy 127.0.0.1:8080 { flush_interval -1 } }`
 
 **Traefik**: drop the `ports:` mapping, put the container on Traefik's network, and add labels for
-``Host(`code.demidoff.me`)`` with service port 8080. Traefik streams SSE without extra settings.
+``Host(`foreman.example.com`)`` with service port 8080. Traefik streams SSE without extra settings.
 
 ### Telegram
 
@@ -114,7 +116,7 @@ server {
 2. Message the bot. It answers "Not authorized. Your Telegram user ID is …". Put that ID in
    `TELEGRAM_ALLOWED_USERS` and run `docker compose up -d`.
 3. `TELEGRAM_MODE=webhook` (default): at startup the app calls `setWebhook` with
-   `https://code.demidoff.me/webhook/telegram` and a secret token. Check it with
+   `https://foreman.example.com/webhook/telegram` and a secret token. Check it with
    `curl https://api.telegram.org/bot<TOKEN>/getWebhookInfo`.
    `TELEGRAM_MODE=polling` uses outbound long polling instead. It needs no public route and works even when the
    web UI is down.

@@ -40,7 +40,7 @@ const telegramToken = optional("TELEGRAM_BOT_TOKEN");
 export const config = {
 	dataDir,
 	port: positive("PORT", 8080),
-	/** Public base URL, used to register the Telegram webhook (https://code.demidoff.me). */
+	/** Public base URL, e.g. https://foreman.example.com: registers the Telegram webhook and is accepted as Origin. */
 	publicUrl: optional("PUBLIC_URL")?.replace(/\/+$/, ""),
 
 	supervisor: {
